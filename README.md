@@ -1,12 +1,14 @@
 # Local Agent Conversations
 
-Run from this directory on the workspace's Ubuntu system with its NVIDIA GPU.
+Run from this directory on Ubuntu. The defaults are tuned for a single NVIDIA A40.
 
 ```bash
 python3 main.py
 ```
 
 The first launch needs internet access and about 45 GB of free disk space. It downloads the pinned CUDA build of llama.cpp and the exact Qwen3-Coder-Next 80B Heretic Q3_K_L model, verifies the downloads, and stores them in `.local/`. Relaunch to resume an interrupted model download. Later sessions reuse the installed files and run locally.
+
+The server uses a 16,384-token context with Flash Attention and processes one request at a time. It automatically chooses how many model layers to load onto the GPU, targeting 2 GiB of free GPU memory.
 
 Pick a mode at startup. Both modes use the same local model.
 

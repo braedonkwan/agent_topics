@@ -36,7 +36,8 @@ RUNTIME_ASSETS = (
         "352d3c5be3c2aa92099435d7fe86cc41918102eecab6dce15760669a7237ce17",
     ),
 )
-CONTEXT_SIZE = 4096
+CONTEXT_SIZE = 16_384
+GPU_MEMORY_MARGIN_MIB = 2_048
 
 
 class ModelError(Exception):
@@ -141,6 +142,7 @@ def serve(executable, model_file):
                 str(executable), "--model", str(model_file), "--alias", MODEL,
                 "--host", "127.0.0.1", "--port", str(port), "--parallel", "1",
                 "--ctx-size", str(CONTEXT_SIZE), "--n-gpu-layers", "auto",
+                "--fit", "on", "--fit-target", str(GPU_MEMORY_MARGIN_MIB),
                 "--flash-attn", "on", "--jinja", "--reasoning", "off",
                 "--no-ui", "--cors-origins", "localhost",
             ],

@@ -1,8 +1,7 @@
-"""Chat with one agent or listen to two agents using the same local model."""
+"""Chat with one agent or listen to two agents using the same model."""
 
 import argparse
-from contextlib import contextmanager
-import fcntl
+from contextlib import contextmanager, nullcontext
 from http.client import HTTPException
 import json
 import re
@@ -10,13 +9,11 @@ import signal
 import sys
 from urllib.error import HTTPError, URLError
 
-from local_model import (
-    CONTEXT_SIZE, LOCAL, MODEL, ModelError, install_model, install_runtime, serve,
-)
+from local_model import start_local_model
+from model_client import ModelError, OpenAIClient
 
 
 AGENTS = ("Agent 1", "Agent 2")
-MAX_REPLY_TOKENS = 320
 MAX_ROLE_CHARS = 500
 MAX_MESSAGE_CHARS = 2000
 CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
@@ -54,32 +51,33 @@ def model_response(client, path, payload):
         raise ModelError("Could not read the response from the model server.") from error
 
 
-def count_tokens(client, payload):
-    with model_response(client, "/v1/chat/completions/input_tokens", payload) as response:
+def count_tokens(client, messages):
+    payload = {"model": client.model, client.token_count_field: messages}
+    with model_response(client, client.token_count_path, payload) as response:
         tokens = json.load(response)["input_tokens"]
         if not isinstance(tokens, int) or tokens < 0:
             raise ValueError("Invalid input token count")
         return tokens
 
 
-def discussion_payload(client, roles, opening, history, speaker):
-    budget = CONTEXT_SIZE - MAX_REPLY_TOKENS - 32
+def discussion_messages(client, roles, opening, history, speaker):
+    budget = client.context_size - client.max_reply_tokens - 32
     if not history:
         # Leave space for the first reply in Agent 2's prompt.
-        budget -= MAX_REPLY_TOKENS + 128
+        budget -= client.max_reply_tokens + 128
     while True:
-        payload = {"model": MODEL, "messages": prompt_for(roles, opening, history, speaker)}
-        if count_tokens(client, payload) <= budget:
-            return payload
+        messages = prompt_for(roles, opening, history, speaker)
+        if count_tokens(client, messages) <= budget:
+            return messages
         if len(history) < 2:
             raise ModelError("The roles and opening are too long. Restart with shorter inputs.")
         # Trim whole rounds so Agent 2 still receives Agent 1's current reply.
         del history[:2]
 
 
-def stream_reply(client, payload, label):
+def stream_reply(client, messages, label):
     parts = []
-    payload.update(stream=True, max_tokens=MAX_REPLY_TOKENS, temperature=0.7)
+    payload = {"model": client.model, "messages": messages, "stream": True, **client.completion_options}
     print(f"\n[{label}]", flush=True)
     try:
         with model_response(client, "/v1/chat/completions", payload) as response:
@@ -156,18 +154,18 @@ def direct_chat(client):
             print("Started a fresh chat.")
             continue
 
-        payload = {"model": MODEL, "messages": history + [{"role": "user", "content": message}]}
+        messages = history + [{"role": "user", "content": message}]
         try:
-            while count_tokens(client, payload) > CONTEXT_SIZE - MAX_REPLY_TOKENS - 32:
+            while count_tokens(client, messages) > client.context_size - client.max_reply_tokens - 32:
                 # Drop an old user/assistant pair and keep the new message.
-                if len(payload["messages"]) == 1:
+                if len(messages) == 1:
                     raise ModelError("This message is too long for the model. Try a shorter message.")
-                payload["messages"] = payload["messages"][2:]
-            reply = stream_reply(client, payload, "Agent")
+                messages = messages[2:]
+            reply = stream_reply(client, messages, "Agent")
         except ModelError as error:
             print(f"\n{error}", file=sys.stderr, flush=True)
         else:
-            history = payload["messages"] + [{"role": "assistant", "content": reply}]
+            history = messages + [{"role": "assistant", "content": reply}]
 
 
 def converse(client):
@@ -183,8 +181,8 @@ def converse(client):
             for speaker in AGENTS:
                 while True:
                     try:
-                        payload = discussion_payload(client, roles, opening, history, speaker)
-                        reply = stream_reply(client, payload, f"{speaker} · {roles[speaker]}")
+                        messages = discussion_messages(client, roles, opening, history, speaker)
+                        reply = stream_reply(client, messages, f"{speaker} · {roles[speaker]}")
                         history.append((speaker, reply))
                     except ModelError as error:
                         print(f"\n{error}", file=sys.stderr, flush=True)
@@ -203,25 +201,19 @@ def converse(client):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.parse_args()
+    parser.add_argument("--local", action="store_true", help="Run the local Qwen model on the GPU.")
+    args = parser.parse_args()
     try:
         mode = choose_mode()
         if mode == "s":
             print("Stopped.", flush=True)
             return 0
-        LOCAL.mkdir(exist_ok=True)
-        with (LOCAL / "session.lock").open("a") as lock:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError as error:
-                raise ModelError("A conversation is already running in this workspace.") from error
-            executable = install_runtime()
-            model_path = install_model()
-            with serve(executable, model_path) as client:
-                print("Qwen3-Coder-Next 80B Heretic · Q3_K_L", flush=True)
-                while mode != "s":
-                    action = direct_chat(client) if mode == "1" else converse(client)
-                    mode = choose_mode() if action == "m" else action
+        model_session = start_local_model() if args.local else nullcontext(OpenAIClient())
+        with model_session as client:
+            print(client.model, flush=True)
+            while mode != "s":
+                action = direct_chat(client) if mode == "1" else converse(client)
+                mode = choose_mode() if action == "m" else action
     except (EOFError, KeyboardInterrupt):
         pass
     except (ModelError, OSError) as error:

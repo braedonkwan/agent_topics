@@ -1,5 +1,7 @@
 """Install and run the pinned llama.cpp server and GGUF model."""
 
+from contextlib import contextmanager
+import fcntl
 import hashlib
 import json
 import os
@@ -10,9 +12,10 @@ import subprocess
 import tarfile
 import tempfile
 import time
-from contextlib import contextmanager
 from urllib.error import URLError
-from urllib.request import ProxyHandler, Request, build_opener
+from urllib.request import ProxyHandler, build_opener
+
+from model_client import ModelClient, ModelError
 
 
 LOCAL = Path(__file__).resolve().parent / ".local"
@@ -40,8 +43,16 @@ CONTEXT_SIZE = 16_384
 GPU_MEMORY_MARGIN_MIB = 2_048
 
 
-class ModelError(Exception):
-    """A download, startup, or inference failed."""
+class LocalModelClient(ModelClient):
+    model = MODEL
+    context_size = CONTEXT_SIZE
+    max_reply_tokens = 320
+    token_count_path = "/v1/chat/completions/input_tokens"
+    token_count_field = "messages"
+    completion_options = {"max_tokens": max_reply_tokens, "temperature": 0.7}
+
+    def __init__(self, base_url):
+        super().__init__(base_url, opener=build_opener(ProxyHandler({})))
 
 
 def download(filename, url, size, expected_hash):
@@ -107,20 +118,18 @@ def install_model():
     )
 
 
-class ModelClient:
-    def __init__(self, base_url):
-        self.base_url = base_url
-        self.opener = build_opener(ProxyHandler({}))
-
-    def open(self, path, payload=None, timeout=180):
-        if payload is None:
-            return self.opener.open(self.base_url + path, timeout=timeout)
-        request = Request(
-            self.base_url + path,
-            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-        )
-        return self.opener.open(request, timeout=timeout)
+@contextmanager
+def start_local_model():
+    LOCAL.mkdir(exist_ok=True)
+    with (LOCAL / "session.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise ModelError("A conversation is already running in this workspace.") from error
+        executable = install_runtime()
+        model_path = install_model()
+        with serve(executable, model_path) as client:
+            yield client
 
 
 @contextmanager
@@ -128,7 +137,7 @@ def serve(executable, model_file):
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
-    client = ModelClient(f"http://127.0.0.1:{port}")
+    client = LocalModelClient(f"http://127.0.0.1:{port}")
     env = os.environ.copy()
     library_paths = sorted({str(path.parent) for path in RUNTIME_DIR.rglob("*.so*")})
     if env.get("LD_LIBRARY_PATH"):
